@@ -53,7 +53,7 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "check": "node scripts/build.mjs --check && node --check index.js && node --check client.js && node scripts/check-pricing.mjs && node scripts/smoke.mjs",
+    "check": "node scripts/build.mjs --check && node --check index.js && node --check client.js && node scripts/check-pricing.mjs && node scripts/check-usage-cache.mjs && node scripts/smoke.mjs",
     "release": "node scripts/release.mjs",
     "check:install": "node scripts/fresh-install.mjs",
     "prepublishOnly": "npm run check"
