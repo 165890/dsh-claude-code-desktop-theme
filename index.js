@@ -8,9 +8,9 @@
  */
 
 import { execFile } from 'node:child_process'
-import { readFileSync, statSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 // ── External UI serif asset (D8 / M0-S6) ───────────────────────────────────
 // The browser half no longer inlines the 2.6 MB GB2312 serif; the Host serves it
@@ -107,6 +107,10 @@ function installFontAssetRoute(ctx) {
 const SUMMARY_PATH = '/api/dsh-claude-code-desktop-theme/usage-summary'
 /** How long one computed summary stays fresh (ms). */
 const CACHE_TTL_MS = 30_000
+/** Bump when the persisted fold shape changes; older files are ignored. */
+const USAGE_FOLD_CACHE_VERSION = 1
+const USAGE_FOLD_CACHE_ENV = 'DSH_THEME_USAGE_FOLD_CACHE_FILE'
+const USAGE_FOLD_CACHE_PATH = join(homedir(), '.dsh', 'dsh-claude-code-desktop-theme', 'usage-fold-cache.json')
 
 /** Heatmap coverage: 52 weeks like the reference card (52 columns × 7 rows). */
 const HEATMAP_DAYS = 52 * 7
@@ -261,6 +265,111 @@ function foldSession(events, meta) {
   return { root: meta.root, createdAt: meta.createdAt, days }
 }
 
+/** Filesystem path of the persistent per-session fold cache. */
+function usageFoldCacheFilePath() {
+  const custom = process.env[USAGE_FOLD_CACHE_ENV]
+  return typeof custom === 'string' && custom.trim() !== '' ? custom.trim() : USAGE_FOLD_CACHE_PATH
+}
+
+const isNonNegativeNumber = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0
+
+/**
+ * Convert one fold into JSON-safe arrays (Maps become entry lists).
+ * @param {{ root: boolean, createdAt: number, days: Map<string, object> }} fold
+ */
+function serializeFold(fold) {
+  return {
+    root: fold.root,
+    createdAt: fold.createdAt,
+    days: [...fold.days].map(([key, day]) => [
+      key,
+      {
+        tokens: day.tokens,
+        messages: day.messages,
+        requests: day.requests,
+        hours: day.hours,
+        models: [...day.models].map(([name, entry]) => [
+          name,
+          { tokens: entry.tokens, messages: entry.messages, requests: entry.requests, provider: entry.provider },
+        ]),
+      },
+    ]),
+  }
+}
+
+/**
+ * Revive one persisted fold; any malformed entry is discarded so it is folded
+ * again from the session log.
+ * @param {unknown} value
+ * @returns {{ root: boolean, createdAt: number, days: Map<string, object> } | undefined}
+ */
+function reviveFold(value) {
+  if (value === null || typeof value !== 'object') return undefined
+  if (typeof value.root !== 'boolean' || !isNonNegativeNumber(value.createdAt) || !Array.isArray(value.days)) return undefined
+  const days = new Map()
+  for (const row of value.days) {
+    if (!Array.isArray(row) || row.length !== 2 || typeof row[0] !== 'string') return undefined
+    const day = row[1]
+    if (day === null || typeof day !== 'object') return undefined
+    if (!isNonNegativeNumber(day.tokens) || !isNonNegativeNumber(day.messages) || !isNonNegativeNumber(day.requests)) return undefined
+    if (!Array.isArray(day.hours) || day.hours.length !== 24 || !day.hours.every(isNonNegativeNumber)) return undefined
+    if (!Array.isArray(day.models)) return undefined
+    const models = new Map()
+    for (const modelRow of day.models) {
+      if (!Array.isArray(modelRow) || modelRow.length !== 2 || typeof modelRow[0] !== 'string') return undefined
+      const entry = modelRow[1]
+      if (entry === null || typeof entry !== 'object') return undefined
+      if (!isNonNegativeNumber(entry.tokens) || !isNonNegativeNumber(entry.messages) || !isNonNegativeNumber(entry.requests)) return undefined
+      if (entry.provider !== undefined && typeof entry.provider !== 'string') return undefined
+      models.set(modelRow[0], { tokens: entry.tokens, messages: entry.messages, requests: entry.requests, provider: entry.provider })
+    }
+    days.set(row[0], { tokens: day.tokens, messages: day.messages, requests: day.requests, hours: [...day.hours], models })
+  }
+  return { root: value.root, createdAt: value.createdAt, days }
+}
+
+/** Session id -> folded summary, loaded once per process and updated in place. */
+let usageFoldCache
+
+/** Load the persisted fold cache, or an empty one when it is absent or malformed. */
+function loadUsageFoldCache() {
+  if (usageFoldCache !== undefined) return usageFoldCache
+  usageFoldCache = new Map()
+  try {
+    const document = JSON.parse(readFileSync(usageFoldCacheFilePath(), 'utf8'))
+    if (
+      document !== null &&
+      typeof document === 'object' &&
+      document.version === USAGE_FOLD_CACHE_VERSION &&
+      document.sessions !== null &&
+      typeof document.sessions === 'object' &&
+      !Array.isArray(document.sessions)
+    ) {
+      for (const [id, value] of Object.entries(document.sessions)) {
+        const fold = reviveFold(value)
+        if (fold !== undefined) usageFoldCache.set(id, fold)
+      }
+    }
+  } catch {
+    // Missing, unreadable or malformed cache: rebuild entries on demand.
+  }
+  return usageFoldCache
+}
+
+/** Persist the cache atomically; failure only costs a rebuild after restart. */
+function saveUsageFoldCache(cache) {
+  const path = usageFoldCacheFilePath()
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+    const temporary = `${path}.${process.pid}.tmp`
+    const sessions = Object.fromEntries([...cache].map(([id, fold]) => [id, serializeFold(fold)]))
+    writeFileSync(temporary, `${JSON.stringify({ version: USAGE_FOLD_CACHE_VERSION, sessions })}\n`)
+    renameSync(temporary, path)
+  } catch {
+    // Persistence is an optimization and must never fail the summary route.
+  }
+}
+
 /**
  * Sum a per-day map into one range metric.
  * @param {Map<string, object>} dayMap - merged per-day accumulator.
@@ -367,22 +476,46 @@ function rangeMetric(dayMap, sessions, startDay, endDay) {
  */
 async function buildSummary(sessionQuery, logger) {
   const records = await sessionQuery.listSessions()
+  const cache = loadUsageFoldCache()
+  const seen = new Set()
+  let dirty = false
   const sessions = []
   for (const record of Array.isArray(records) ? records : []) {
     const header = record?.header
     if (header === undefined || typeof header.id !== 'string') continue
+    const id = header.id
+    seen.add(id)
+    const root = header.origin !== 'subagent' && header.parentSession === undefined
+    const createdAt = header.createdAt ?? 0
+    // Only a session the host explicitly reports as not live is immutable enough
+    // to reuse; anything else (including a missing flag) is folded fresh.
+    const live = record?.live !== false
+    if (live) {
+      // A resumed live session invalidates any fold cached before it went live.
+      if (cache.delete(id)) dirty = true
+    } else {
+      const cached = cache.get(id)
+      if (cached !== undefined && cached.root === root && cached.createdAt === createdAt) {
+        sessions.push(cached)
+        continue
+      }
+    }
+
     let observation
     try {
-      observation = await sessionQuery.observeSession(header.id, { projectionMode: 'none' })
+      observation = await sessionQuery.observeSession(id, { projectionMode: 'none' })
     } catch (error) {
-      logger?.warn?.(`dsh-claude-code-desktop-theme: cannot read session "${header.id}": ${String(error?.message ?? error)}`)
+      logger?.warn?.(`dsh-claude-code-desktop-theme: cannot read session "${id}": ${String(error?.message ?? error)}`)
       continue
     }
     try {
       const events = Array.isArray(observation?.events) ? observation.events : []
-      if (events.length === 0) continue
-      const root = header.origin !== 'subagent' && header.parentSession === undefined
-      sessions.push(foldSession(events, { root, createdAt: header.createdAt ?? 0 }))
+      const folded = foldSession(events, { root, createdAt })
+      sessions.push(folded)
+      if (!live) {
+        cache.set(id, folded)
+        dirty = true
+      }
     } finally {
       try {
         observation?.[Symbol.dispose]?.()
@@ -391,6 +524,15 @@ async function buildSummary(sessionQuery, logger) {
       }
     }
   }
+
+  // Drop folds of sessions that no longer exist in the host's list.
+  for (const id of [...cache.keys()]) {
+    if (!seen.has(id)) {
+      cache.delete(id)
+      dirty = true
+    }
+  }
+  if (dirty) saveUsageFoldCache(cache)
 
   const dayMap = new Map()
   for (const session of sessions) {
